@@ -1,0 +1,3075 @@
+
+# ============================================================
+# PROGRAMA MONITORA - PNCV
+# SCRIPT R 01 - ANALISE EXPLORATORIA INTEGRADA DO MDS
+# VERSAO 1.0
+#
+# Entrada: CSVs do Script GEE 01 - V2.5
+# Areas: A1, A2 e A3
+#
+# Analises:
+# 1. Integridade e controle de qualidade
+# 2. Comparacao dos metodos de normalizacao
+# 3. Sensibilidade a resolucao espacial
+# 4. Sensibilidade ao raio de vizinhanca
+# 5. Influencia topografica
+# 6. Redundancia das variaveis e PCA
+#
+# Natureza: exploratoria e descritiva
+# ============================================================
+
+
+# ============================================================
+# 01. PACOTES
+# ============================================================
+
+pacotes <- c(
+  "tidyverse",
+  "patchwork",
+  "scales"
+)
+
+faltantes <- pacotes[
+  !pacotes %in% installed.packages()[, "Package"]
+]
+
+if (length(faltantes) > 0) {
+  install.packages(faltantes)
+}
+
+invisible(
+  lapply(pacotes, library, character.only = TRUE)
+)
+
+set.seed(42)
+
+options(scipen = 999)
+
+
+# ============================================================
+# 02. CONFIGURACOES
+# ============================================================
+
+# ALTERAR APENAS O CAMINHO ABAIXO
+
+PASTA_DADOS <- "D:/Backup Disco Mari/Documentos/CBC/RPA-SR/MDS_exploratorio"
+
+PASTA_SAIDA <- file.path(
+  PASTA_DADOS,
+  "R01_Analise_Estrutural"
+)
+
+AREAS <- c("A1", "A2", "A3")
+
+RESOLUCOES <- c(10, 20)
+
+RAIOS <- c(1, 3)
+
+N_PARCELAS <- 5
+
+N_PONTOS_PARCELA <- 300
+
+TOL_COORD <- 0.0001
+
+LIMIAR_COR <- 0.90
+
+LIMIAR_EXTREMO <- 3
+
+DPI <- 300
+
+dir.create(
+  PASTA_SAIDA,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+PASTA_TABELAS <- file.path(
+  PASTA_SAIDA, "Tabelas"
+)
+
+PASTA_FIGURAS <- file.path(
+  PASTA_SAIDA, "Figuras"
+)
+
+PASTA_BASES <- file.path(
+  PASTA_SAIDA, "Bases"
+)
+
+for (pasta in c(
+  PASTA_TABELAS,
+  PASTA_FIGURAS,
+  PASTA_BASES
+)) {
+  dir.create(
+    pasta,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+
+# ============================================================
+# 03. FUNCOES AUXILIARES
+# ============================================================
+
+salvar_tabela <- function(x, nome) {
+  
+  readr::write_csv(
+    x,
+    file.path(PASTA_TABELAS, nome),
+    na = ""
+  )
+  
+}
+
+salvar_figura <- function(
+    figura,
+    nome,
+    largura = 12,
+    altura = 8
+) {
+  
+  ggsave(
+    filename = file.path(
+      PASTA_FIGURAS, nome
+    ),
+    plot = figura,
+    width = largura,
+    height = altura,
+    dpi = DPI,
+    bg = "white"
+  )
+  
+}
+
+cor_segura <- function(
+    x, y,
+    metodo = "pearson"
+) {
+  
+  ok <- is.finite(x) & is.finite(y)
+  
+  if (sum(ok) < 3) {
+    return(NA_real_)
+  }
+  
+  x <- x[ok]
+  y <- y[ok]
+  
+  if (sd(x) == 0 || sd(y) == 0) {
+    return(NA_real_)
+  }
+  
+  cor(x, y, method = metodo)
+  
+}
+
+quantil_seguro <- function(x, p) {
+  
+  x <- x[is.finite(x)]
+  
+  if (length(x) == 0) {
+    return(NA_real_)
+  }
+  
+  as.numeric(
+    quantile(x, p, names = FALSE)
+  )
+  
+}
+
+media_segura <- function(x) {
+  
+  x <- x[is.finite(x)]
+  
+  if (length(x) == 0) {
+    return(NA_real_)
+  }
+  
+  mean(x)
+  
+}
+
+tema_cientifico <- function() {
+  
+  theme_bw(base_size = 12) +
+    
+    theme(
+      panel.grid.minor = element_blank(),
+      legend.position = "bottom",
+      strip.background = element_rect(
+        fill = "grey95"
+      ),
+      plot.title = element_text(
+        face = "bold"
+      ),
+      axis.text = element_text(
+        colour = "black"
+      )
+    )
+  
+}
+
+cores_areas <- c(
+  A1 = "#4477AA",
+  A2 = "#CC8844",
+  A3 = "#228866"
+)
+
+
+# ============================================================
+# 04. IMPORTACAO DAS BASES
+# ============================================================
+
+arquivos_amostras <- file.path(
+  PASTA_DADOS,
+  paste0(
+    AREAS,
+    "_V25_QUICK_01_amostras.csv"
+  )
+)
+
+arquivos_parcelas <- file.path(
+  PASTA_DADOS,
+  paste0(
+    AREAS,
+    "_V25_QUICK_02_parcelas.csv"
+  )
+)
+
+arquivos <- c(
+  arquivos_amostras,
+  arquivos_parcelas
+)
+
+if (any(!file.exists(arquivos))) {
+  
+  stop(
+    paste(
+      "Arquivos nao encontrados:",
+      paste(
+        arquivos[!file.exists(arquivos)],
+        collapse = "\n"
+      )
+    )
+  )
+  
+}
+
+amostras <- map_dfr(
+  arquivos_amostras,
+  ~ read_csv(
+    .x,
+    na = c("", "NA", "-9999"),
+    show_col_types = FALSE
+  )
+)
+
+parcelas <- map_dfr(
+  arquivos_parcelas,
+  ~ read_csv(
+    .x,
+    na = c("", "NA", "-9999"),
+    show_col_types = FALSE
+  )
+)
+
+amostras <- amostras %>%
+  mutate(
+    area = as.character(area),
+    plot_id = as.character(plot_id),
+    sample_id = as.character(sample_id),
+    resolucao_cm = as.numeric(
+      resolucao_cm
+    )
+  )
+
+parcelas <- parcelas %>%
+  mutate(
+    area = as.character(area),
+    plot_id = as.character(plot_id)
+  )
+
+cat("\nBASE IMPORTADA\n")
+
+print(dim(amostras))
+print(dim(parcelas))
+
+print(
+  amostras %>%
+    count(area, resolucao_cm)
+)
+
+
+# ============================================================
+# 05. DEFINICAO DAS VARIAVEIS
+# ============================================================
+
+metodos_locais <- c(
+  "open",
+  "p5",
+  "p10",
+  "p20",
+  "hybrid"
+)
+
+vars_altura <- unlist(
+  lapply(
+    RAIOS,
+    function(r) {
+      paste0(
+        "h_",
+        metodos_locais,
+        "_",
+        r,
+        "m"
+      )
+    }
+  )
+)
+
+vars_srtm <- c(
+  "h_srtm_raw",
+  "h_srtm_center"
+)
+
+prefixos_estrutura <- c(
+  "sd_mds",
+  "range_mds",
+  "tpi_mds",
+  "p90_p10_mds",
+  "mean_open",
+  "sd_open",
+  "range_open",
+  "p90_p10_open",
+  "mean_p10",
+  "sd_p10",
+  "range_p10",
+  "p90_p10_p10"
+)
+
+vars_estrutura <- unlist(
+  lapply(
+    RAIOS,
+    function(r) {
+      paste0(
+        prefixos_estrutura,
+        "_",
+        r,
+        "m"
+      )
+    }
+  )
+)
+
+vars_artefatos <- c(
+  "artifact_median_residual",
+  "artifact_median_abs",
+  "artifact_local_range",
+  "artifact_gradient",
+  "artifact_anisotropy"
+)
+
+vars_topografia <- c(
+  "mds",
+  "srtm",
+  "slope_mds",
+  "slope_srtm",
+  "h_srtm_raw",
+  "h_srtm_center"
+)
+
+vars_qc <- grep(
+  "^qc_",
+  names(amostras),
+  value = TRUE
+)
+
+vars_extremos <- grep(
+  "^qc_extreme",
+  vars_qc,
+  value = TRUE
+)
+
+vars_qc_validade <- setdiff(
+  vars_qc,
+  vars_extremos
+)
+
+vars_analise <- unique(
+  c(
+    vars_altura,
+    vars_estrutura,
+    vars_artefatos,
+    vars_topografia
+  )
+)
+
+vars_obrigatorias <- unique(
+  c(
+    "area",
+    "plot_id",
+    "sample_id",
+    "row_id",
+    "pixel_id",
+    "resolucao_cm",
+    "x_utm",
+    "y_utm",
+    "valid_mds",
+    "coverage_mds",
+    "red",
+    "green",
+    "blue",
+    vars_analise,
+    vars_qc
+  )
+)
+
+faltantes <- setdiff(
+  vars_obrigatorias,
+  names(amostras)
+)
+
+if (length(faltantes) > 0) {
+  
+  stop(
+    paste(
+      "Colunas ausentes:",
+      paste(faltantes, collapse = ", ")
+    )
+  )
+  
+}
+
+stopifnot(length(vars_qc) == 18)
+
+amostras <- amostras %>%
+  mutate(
+    across(
+      all_of(
+        unique(
+          c(
+            vars_analise,
+            vars_qc,
+            "valid_mds",
+            "coverage_mds",
+            "x_utm",
+            "y_utm",
+            "red",
+            "green",
+            "blue"
+          )
+        )
+      ),
+      as.numeric
+    )
+  )
+
+
+# ============================================================
+# BLOCO 1
+# INTEGRIDADE E CONTROLE DE QUALIDADE
+# ============================================================
+
+
+# 06. VALIDACAO DOS IDENTIFICADORES
+
+duplicados <- amostras %>%
+  count(
+    area,
+    sample_id,
+    resolucao_cm
+  ) %>%
+  filter(n != 1)
+
+salvar_tabela(
+  duplicados,
+  "01_identificadores_duplicados.csv"
+)
+
+if (nrow(duplicados) > 0) {
+  stop("Existem identificadores duplicados.")
+}
+
+if (anyDuplicated(amostras$row_id) > 0) {
+  stop("Existem row_id duplicados.")
+}
+
+if (anyDuplicated(parcelas$plot_id) > 0) {
+  stop("Existem parcelas duplicadas.")
+}
+
+sem_parcela <- anti_join(
+  amostras,
+  parcelas,
+  by = c("area", "plot_id")
+)
+
+if (nrow(sem_parcela) > 0) {
+  stop("Existem amostras sem parcela correspondente.")
+}
+
+
+# 07. VALIDACAO GEOMETRICA
+
+validacao_geometrica <- amostras %>%
+  
+  left_join(
+    parcelas %>%
+      select(
+        area,
+        plot_id,
+        centro_x_utm,
+        centro_y_utm,
+        tamanho_nominal_m
+      ),
+    by = c("area", "plot_id"),
+    suffix = c("", "_ref")
+  ) %>%
+  
+  mutate(
+    
+    dx = abs(
+      x_utm - centro_x_utm_ref
+    ),
+    
+    dy = abs(
+      y_utm - centro_y_utm_ref
+    ),
+    
+    dentro = (
+      dx <= tamanho_nominal_m / 2 + TOL_COORD &
+        dy <= tamanho_nominal_m / 2 + TOL_COORD
+    ),
+    
+    limite_pixel_m =
+      resolucao_cm / 100 *
+      sqrt(2) / 2,
+    
+    pixel_consistente =
+      dist_ponto_pixel_m <=
+      limite_pixel_m + 0.001
+    
+  )
+
+resumo_geometrico <- validacao_geometrica %>%
+  
+  group_by(area, resolucao_cm) %>%
+  
+  summarise(
+    
+    n = n(),
+    
+    fora_parcela = sum(
+      !dentro | is.na(dentro)
+    ),
+    
+    pixel_inconsistente = sum(
+      !pixel_consistente |
+        is.na(pixel_consistente)
+    ),
+    
+    erro_max_reprojecao_m = max(
+      erro_reprojecao_m,
+      na.rm = TRUE
+    ),
+    
+    .groups = "drop"
+    
+  )
+
+salvar_tabela(
+  resumo_geometrico,
+  "02_validacao_geometrica.csv"
+)
+
+if (
+  any(resumo_geometrico$fora_parcela > 0) ||
+  any(resumo_geometrico$pixel_inconsistente > 0)
+) {
+  stop("Falha na validacao geometrica.")
+}
+
+
+# 08. VALIDACAO DO PAREAMENTO
+
+pareamento <- amostras %>%
+  
+  group_by(area, plot_id, sample_id) %>%
+  
+  summarise(
+    
+    n_registros = n(),
+    
+    n_resolucoes = n_distinct(
+      resolucao_cm
+    ),
+    
+    dx = max(x_utm) - min(x_utm),
+    
+    dy = max(y_utm) - min(y_utm),
+    
+    .groups = "drop"
+    
+  ) %>%
+  
+  mutate(
+    
+    valido =
+      n_registros == 2 &
+      n_resolucoes == 2 &
+      dx <= TOL_COORD &
+      dy <= TOL_COORD
+    
+  )
+
+salvar_tabela(
+  pareamento,
+  "03_validacao_pareamento.csv"
+)
+
+if (any(!pareamento$valido | is.na(pareamento$valido))) {
+  stop("Falha no pareamento entre resolucoes.")
+}
+
+
+# 09. COMPLETUDE E PIXELS REPETIDOS
+
+vars_completude <- unique(
+  c(
+    vars_analise,
+    vars_qc,
+    "red",
+    "green",
+    "blue",
+    "coverage_mds",
+    "valid_mds"
+  )
+)
+
+resumo_integridade <- amostras %>%
+  
+  mutate(
+    
+    registro_completo =
+      if_all(
+        all_of(vars_completude),
+        ~ is.finite(.x)
+      )
+    
+  ) %>%
+  
+  group_by(area, resolucao_cm) %>%
+  
+  summarise(
+    
+    n_registros = n(),
+    
+    n_parcelas = n_distinct(plot_id),
+    
+    n_pontos = n_distinct(sample_id),
+    
+    n_pixels = n_distinct(pixel_id),
+    
+    repeticoes_pixel =
+      n_registros - n_pixels,
+    
+    n_completos = sum(
+      registro_completo
+    ),
+    
+    pct_completos =
+      100 * n_completos / n_registros,
+    
+    pct_mds_valido =
+      100 * mean(
+        valid_mds == 1,
+        na.rm = TRUE
+      ),
+    
+    .groups = "drop"
+    
+  )
+
+salvar_tabela(
+  resumo_integridade,
+  "04_resumo_integridade.csv"
+)
+
+ausencias <- amostras %>%
+  
+  group_by(area, resolucao_cm) %>%
+  
+  summarise(
+    
+    across(
+      all_of(vars_completude),
+      ~ sum(!is.finite(.x))
+    ),
+    
+    .groups = "drop"
+    
+  ) %>%
+  
+  pivot_longer(
+    
+    cols = -c(area, resolucao_cm),
+    
+    names_to = "variavel",
+    
+    values_to = "n_ausencias"
+    
+  )
+
+salvar_tabela(
+  ausencias,
+  "05_valores_ausentes.csv"
+)
+
+
+# 10. CONTROLE DE QUALIDADE
+
+qc_resumo <- amostras %>%
+  
+  select(
+    area,
+    resolucao_cm,
+    all_of(vars_qc)
+  ) %>%
+  
+  pivot_longer(
+    
+    cols = all_of(vars_qc),
+    
+    names_to = "indicador",
+    
+    values_to = "valor"
+    
+  ) %>%
+  
+  group_by(
+    area,
+    resolucao_cm,
+    indicador
+  ) %>%
+  
+  summarise(
+    
+    n = n(),
+    
+    n_zero = sum(valor == 0, na.rm = TRUE),
+    
+    n_um = sum(valor == 1, na.rm = TRUE),
+    
+    n_ausente = sum(is.na(valor)),
+    
+    n_outros = sum(
+      !is.na(valor) &
+        !valor %in% c(0, 1)
+    ),
+    
+    pct_um = 100 * n_um / n,
+    
+    .groups = "drop"
+    
+  ) %>%
+  
+  mutate(
+    
+    tipo = if_else(
+      grepl("^qc_extreme", indicador),
+      "Extremo",
+      "Validade"
+    )
+    
+  )
+
+salvar_tabela(
+  qc_resumo,
+  "06_indicadores_qualidade.csv"
+)
+
+fig_qc <- qc_resumo %>%
+  
+  filter(tipo == "Validade") %>%
+  
+  ggplot(
+    aes(
+      x = factor(resolucao_cm),
+      y = indicador,
+      fill = pct_um
+    )
+  ) +
+  
+  geom_tile(colour = "white") +
+  
+  facet_wrap(~ area) +
+  
+  scale_fill_gradient(
+    low = "#CC6677",
+    high = "#228866",
+    limits = c(0, 100)
+  ) +
+  
+  labs(
+    x = "Resolucao (cm)",
+    y = NULL,
+    fill = "Validos (%)",
+    title = "Controle de qualidade"
+  ) +
+  
+  tema_cientifico()
+
+salvar_figura(
+  fig_qc,
+  "01_controle_qualidade.png",
+  11, 8
+)
+
+
+# 11. RESUMO POR PARCELA
+
+resumo_parcelas <- amostras %>%
+  
+  group_by(
+    area,
+    plot_id,
+    resolucao_cm
+  ) %>%
+  
+  summarise(
+    
+    n_pontos = n_distinct(sample_id),
+    
+    n_pixels = n_distinct(pixel_id),
+    
+    n_registros = n(),
+    
+    across(
+      all_of(vars_qc_validade),
+      ~ mean(.x == 1, na.rm = TRUE)
+    ),
+    
+    .groups = "drop"
+    
+  )
+
+salvar_tabela(
+  resumo_parcelas,
+  "07_qualidade_por_parcela.csv"
+)
+
+salvar_tabela(
+  parcelas,
+  "08_parcelas_consolidadas.csv"
+)
+
+if (
+  any(resumo_parcelas$n_pontos != N_PONTOS_PARCELA)
+) {
+  warning("Numero de pontos diferente do previsto.")
+}
+
+
+# 12. FILTRO CONSERVADOR PARA ANALISE
+
+# As bases originais sao preservadas.
+# O filtro exclui registros com falhas de validade.
+# Alturas extremas nao sao excluidas automaticamente.
+
+dados <- amostras %>%
+  
+  filter(
+    
+    valid_mds == 1,
+    
+    if_all(
+      all_of(vars_qc_validade),
+      ~ !is.na(.x) & .x == 1
+    )
+    
+  )
+
+# Manter somente pares completos entre resolucoes.
+
+dados <- dados %>%
+  
+  group_by(area, plot_id, sample_id) %>%
+  
+  filter(
+    n() == 2,
+    n_distinct(resolucao_cm) == 2
+  ) %>%
+  
+  ungroup()
+
+salvar_tabela(
+  
+  dados %>%
+    count(area, resolucao_cm),
+  
+  "09_registros_apos_filtro.csv"
+  
+)
+
+if (nrow(dados) == 0) {
+  stop("Nenhum registro valido apos os filtros.")
+}
+
+write_csv(
+  
+  amostras,
+  
+  file.path(
+    PASTA_BASES,
+    "base_integrada_original.csv"
+  )
+  
+)
+
+write_csv(
+  
+  dados,
+  
+  file.path(
+    PASTA_BASES,
+    "base_integrada_validada.csv"
+  )
+  
+)
+
+
+# ============================================================
+# BLOCO 2
+# COMPARACAO DOS METODOS DE NORMALIZACAO
+# ============================================================
+
+
+# 13. FORMATO LONGO DAS ALTURAS
+
+alturas <- dados %>%
+  
+  select(
+    
+    area,
+    plot_id,
+    sample_id,
+    resolucao_cm,
+    all_of(vars_altura)
+    
+  ) %>%
+  
+  pivot_longer(
+    
+    cols = all_of(vars_altura),
+    
+    names_to = c("metodo", "raio_m"),
+    
+    names_pattern =
+      "^h_(open|p5|p10|p20|hybrid)_([0-9]+)m$",
+    
+    values_to = "altura_m"
+    
+  ) %>%
+  
+  mutate(
+    
+    raio_m = as.numeric(raio_m),
+    
+    metodo = factor(
+      
+      metodo,
+      
+      levels = metodos_locais,
+      
+      labels = c(
+        "Abertura",
+        "P5",
+        "P10",
+        "P20",
+        "Hibrido"
+      )
+      
+    )
+    
+  )
+
+
+# 14. ESTATISTICAS DESCRITIVAS
+
+resumo_alturas <- alturas %>%
+  
+  group_by(
+    area,
+    resolucao_cm,
+    raio_m,
+    metodo
+  ) %>%
+  
+  summarise(
+    
+    n = sum(is.finite(altura_m)),
+    
+    media = media_segura(altura_m),
+    
+    dp = sd(altura_m, na.rm = TRUE),
+    
+    p05 = quantil_seguro(altura_m, 0.05),
+    
+    p25 = quantil_seguro(altura_m, 0.25),
+    
+    mediana = quantil_seguro(altura_m, 0.50),
+    
+    p75 = quantil_seguro(altura_m, 0.75),
+    
+    p95 = quantil_seguro(altura_m, 0.95),
+    
+    p99 = quantil_seguro(altura_m, 0.99),
+    
+    maximo = max(altura_m, na.rm = TRUE),
+    
+    pct_extremos = 100 * mean(
+      altura_m >= LIMIAR_EXTREMO,
+      na.rm = TRUE
+    ),
+    
+    .groups = "drop"
+    
+  )
+
+salvar_tabela(
+  resumo_alturas,
+  "10_estatisticas_alturas.csv"
+)
+
+
+# 15. ESTATISTICAS POR PARCELA
+
+alturas_parcelas <- alturas %>%
+  
+  group_by(
+    area,
+    plot_id,
+    resolucao_cm,
+    raio_m,
+    metodo
+  ) %>%
+  
+  summarise(
+    
+    n = sum(is.finite(altura_m)),
+    
+    media = media_segura(altura_m),
+    
+    mediana = quantil_seguro(
+      altura_m, 0.50
+    ),
+    
+    p95 = quantil_seguro(
+      altura_m, 0.95
+    ),
+    
+    .groups = "drop"
+    
+  )
+
+salvar_tabela(
+  alturas_parcelas,
+  "11_alturas_por_parcela.csv"
+)
+
+
+# 16. COMPARACAO ENTRE METODOS
+
+alturas_metodos <- alturas %>%
+  
+  pivot_wider(
+    
+    names_from = metodo,
+    
+    values_from = altura_m
+    
+  )
+
+pares_metodos <- combn(
+  
+  c(
+    "Abertura",
+    "P5",
+    "P10",
+    "P20",
+    "Hibrido"
+  ),
+  
+  2,
+  
+  simplify = FALSE
+  
+)
+
+comparacao_metodos <- map_dfr(
+  
+  pares_metodos,
+  
+  function(par) {
+    
+    alturas_metodos %>%
+      
+      group_by(
+        area,
+        plot_id,
+        resolucao_cm,
+        raio_m
+      ) %>%
+      
+      summarise(
+        
+        metodo_a = par[1],
+        
+        metodo_b = par[2],
+        
+        n = sum(
+          is.finite(.data[[par[1]]]) &
+            is.finite(.data[[par[2]]])
+        ),
+        
+        diferenca_media = mean(
+          
+          .data[[par[1]]] -
+            .data[[par[2]]],
+          
+          na.rm = TRUE
+          
+        ),
+        
+        mae = mean(
+          
+          abs(
+            .data[[par[1]]] -
+              .data[[par[2]]]
+          ),
+          
+          na.rm = TRUE
+          
+        ),
+        
+        rmse = sqrt(
+          
+          mean(
+            (
+              .data[[par[1]]] -
+                .data[[par[2]]]
+            )^2,
+            na.rm = TRUE
+          )
+          
+        ),
+        
+        pearson = cor_segura(
+          .data[[par[1]]],
+          .data[[par[2]]]
+        ),
+        
+        .groups = "drop"
+        
+      )
+    
+  }
+  
+)
+
+salvar_tabela(
+  comparacao_metodos,
+  "12_comparacao_metodos_por_parcela.csv"
+)
+
+
+# 17. BOXPLOTS DAS ALTURAS
+
+fig_alturas <- ggplot(
+  
+  alturas,
+  
+  aes(
+    x = metodo,
+    y = altura_m,
+    fill = factor(resolucao_cm)
+  )
+  
+) +
+  
+  geom_boxplot(
+    outlier.alpha = 0.12
+  ) +
+  
+  facet_grid(area ~ raio_m) +
+  
+  labs(
+    x = "Metodo de normalizacao",
+    y = "Altura relativa (m)",
+    fill = "Resolucao (cm)",
+    title = "Distribuicao das alturas relativas"
+  ) +
+  
+  tema_cientifico()
+
+salvar_figura(
+  fig_alturas,
+  "02_boxplots_alturas.png",
+  13, 10
+)
+
+
+# 18. COMPARACAO DO P95
+
+fig_p95 <- ggplot(
+  
+  resumo_alturas,
+  
+  aes(
+    x = metodo,
+    y = p95,
+    fill = factor(resolucao_cm)
+  )
+  
+) +
+  
+  geom_col(
+    position = "dodge"
+  ) +
+  
+  facet_grid(area ~ raio_m) +
+  
+  labs(
+    x = "Metodo",
+    y = "Percentil 95 (m)",
+    fill = "Resolucao (cm)",
+    title = "Magnitude das alturas relativas"
+  ) +
+  
+  tema_cientifico()
+
+salvar_figura(
+  fig_p95,
+  "03_percentil95_alturas.png",
+  12, 9
+)
+
+
+# 19. METODOS BASEADOS NO SRTM
+
+srtm_longo <- dados %>%
+  
+  select(
+    area,
+    plot_id,
+    sample_id,
+    resolucao_cm,
+    all_of(vars_srtm)
+  ) %>%
+  
+  pivot_longer(
+    
+    cols = all_of(vars_srtm),
+    
+    names_to = "metodo",
+    
+    values_to = "diferenca_m"
+    
+  )
+
+resumo_srtm <- srtm_longo %>%
+  
+  group_by(
+    area,
+    resolucao_cm,
+    metodo
+  ) %>%
+  
+  summarise(
+    
+    n = sum(is.finite(diferenca_m)),
+    
+    media = media_segura(diferenca_m),
+    
+    mediana = quantil_seguro(
+      diferenca_m, 0.50
+    ),
+    
+    dp = sd(diferenca_m, na.rm = TRUE),
+    
+    p05 = quantil_seguro(
+      diferenca_m, 0.05
+    ),
+    
+    p95 = quantil_seguro(
+      diferenca_m, 0.95
+    ),
+    
+    .groups = "drop"
+    
+  )
+
+salvar_tabela(
+  resumo_srtm,
+  "13_comparacao_srtm.csv"
+)
+
+fig_srtm <- ggplot(
+  
+  srtm_longo,
+  
+  aes(
+    x = area,
+    y = diferenca_m,
+    fill = area
+  )
+  
+) +
+  
+  geom_boxplot(
+    outlier.alpha = 0.15
+  ) +
+  
+  geom_hline(
+    yintercept = 0,
+    linetype = 2
+  ) +
+  
+  facet_grid(
+    metodo ~ resolucao_cm,
+    scales = "free_y"
+  ) +
+  
+  scale_fill_manual(
+    values = cores_areas
+  ) +
+  
+  labs(
+    x = "Area",
+    y = "Diferenca altimetrica (m)",
+    title = "Diferencas entre MDS e SRTM"
+  ) +
+  
+  tema_cientifico()
+
+salvar_figura(
+  fig_srtm,
+  "04_diferencas_srtm.png",
+  11, 8
+)
+
+
+# ============================================================
+# BLOCO 3
+# SENSIBILIDADE A RESOLUCAO ESPACIAL
+# ============================================================
+
+
+# 20. PAREAMENTO 10 CM X 20 CM
+
+vars_resolucao <- unique(
+  c(
+    vars_altura,
+    vars_estrutura,
+    vars_srtm,
+    vars_artefatos,
+    "slope_mds"
+  )
+)
+
+pares_resolucao <- dados %>%
+  
+  select(
+    
+    area,
+    plot_id,
+    sample_id,
+    resolucao_cm,
+    all_of(vars_resolucao)
+    
+  ) %>%
+  
+  pivot_longer(
+    
+    cols = all_of(vars_resolucao),
+    
+    names_to = "variavel",
+    
+    values_to = "valor"
+    
+  ) %>%
+  
+  pivot_wider(
+    
+    names_from = resolucao_cm,
+    
+    values_from = valor,
+    
+    names_prefix = "r"
+    
+  ) %>%
+  
+  filter(
+    is.finite(r10),
+    is.finite(r20)
+  ) %>%
+  
+  mutate(
+    
+    diferenca = r20 - r10,
+    
+    media_par = (r10 + r20) / 2
+    
+  )
+
+
+# 21. FUNCAO DE CONCORDANCIA
+
+resumir_concordancia <- function(base) {
+  
+  base %>%
+    
+    summarise(
+      
+      n_pares = n(),
+      
+      pearson = cor_segura(
+        r10, r20
+      ),
+      
+      spearman = cor_segura(
+        r10, r20, "spearman"
+      ),
+      
+      vies = mean(diferenca),
+      
+      mae = mean(abs(diferenca)),
+      
+      rmse = sqrt(
+        mean(diferenca^2)
+      ),
+      
+      dp_diferenca = sd(diferenca),
+      
+      limite_inferior =
+        vies - 1.96 * dp_diferenca,
+      
+      limite_superior =
+        vies + 1.96 * dp_diferenca,
+      
+      p95_diferenca_abs =
+        quantil_seguro(
+          abs(diferenca), 0.95
+        ),
+      
+      .groups = "drop"
+      
+    )
+  
+}
+
+concordancia_area <- pares_resolucao %>%
+  
+  group_by(area, variavel) %>%
+  
+  resumir_concordancia()
+
+concordancia_parcela <- pares_resolucao %>%
+  
+  group_by(
+    area,
+    plot_id,
+    variavel
+  ) %>%
+  
+  resumir_concordancia()
+
+salvar_tabela(
+  concordancia_area,
+  "14_concordancia_resolucao_area.csv"
+)
+
+salvar_tabela(
+  concordancia_parcela,
+  "15_concordancia_resolucao_parcela.csv"
+)
+
+
+# 22. VARIABILIDADE ENTRE PARCELAS
+
+concordancia_sintese <- concordancia_parcela %>%
+  
+  group_by(area, variavel) %>%
+  
+  summarise(
+    
+    n_parcelas = n_distinct(plot_id),
+    
+    rmse_mediano = median(
+      rmse, na.rm = TRUE
+    ),
+    
+    rmse_min = min(
+      rmse, na.rm = TRUE
+    ),
+    
+    rmse_max = max(
+      rmse, na.rm = TRUE
+    ),
+    
+    mae_mediano = median(
+      mae, na.rm = TRUE
+    ),
+    
+    vies_mediano = median(
+      vies, na.rm = TRUE
+    ),
+    
+    pearson_mediano = quantil_seguro(
+      pearson, 0.50
+    ),
+    
+    .groups = "drop"
+    
+  )
+
+salvar_tabela(
+  concordancia_sintese,
+  "16_variabilidade_concordancia_parcelas.csv"
+)
+
+
+# 23. DISPERSAO ENTRE RESOLUCOES
+
+fig_resolucao <- pares_resolucao %>%
+  
+  filter(variavel %in% vars_altura) %>%
+  
+  ggplot(
+    aes(
+      x = r10,
+      y = r20,
+      colour = area
+    )
+  ) +
+  
+  geom_point(
+    alpha = 0.18,
+    size = 0.6
+  ) +
+  
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = 2
+  ) +
+  
+  facet_wrap(
+    ~ variavel,
+    scales = "free",
+    ncol = 5
+  ) +
+  
+  scale_colour_manual(
+    values = cores_areas
+  ) +
+  
+  labs(
+    x = "Altura relativa a 10 cm (m)",
+    y = "Altura relativa a 20 cm (m)",
+    colour = "Area",
+    title = "Comparacao pareada entre resolucoes"
+  ) +
+  
+  tema_cientifico()
+
+salvar_figura(
+  fig_resolucao,
+  "05_dispersao_resolucoes.png",
+  16, 8
+)
+
+
+# 24. BLAND-ALTMAN
+
+# Limites descritivos de concordancia.
+# Nao representam intervalos de confianca.
+# A dependencia espacial deve ser considerada.
+
+for (a in AREAS) {
+  
+  base_a <- pares_resolucao %>%
+    
+    filter(
+      area == a,
+      variavel %in% vars_altura
+    )
+  
+  limites_a <- concordancia_area %>%
+    
+    filter(
+      area == a,
+      variavel %in% vars_altura
+    )
+  
+  fig_ba <- ggplot(
+    
+    base_a,
+    
+    aes(
+      x = media_par,
+      y = diferenca
+    )
+    
+  ) +
+    
+    geom_point(
+      alpha = 0.18,
+      size = 0.7
+    ) +
+    
+    geom_hline(
+      data = limites_a,
+      aes(yintercept = vies),
+      colour = "#4477AA"
+    ) +
+    
+    geom_hline(
+      data = limites_a,
+      aes(yintercept = limite_inferior),
+      linetype = 2,
+      colour = "#CC6677"
+    ) +
+    
+    geom_hline(
+      data = limites_a,
+      aes(yintercept = limite_superior),
+      linetype = 2,
+      colour = "#CC6677"
+    ) +
+    
+    facet_wrap(
+      ~ variavel,
+      scales = "free",
+      ncol = 5
+    ) +
+    
+    labs(
+      x = "Media das resolucoes (m)",
+      y = "20 cm - 10 cm (m)",
+      title = paste(
+        "Bland-Altman -", a
+      )
+    ) +
+    
+    tema_cientifico()
+  
+  salvar_figura(
+    
+    fig_ba,
+    
+    paste0(
+      "06_bland_altman_",
+      a,
+      ".png"
+    ),
+    
+    16, 8
+    
+  )
+  
+}
+
+
+# 25. RMSE ENTRE RESOLUCOES
+
+fig_rmse <- concordancia_area %>%
+  
+  filter(variavel %in% vars_altura) %>%
+  
+  ggplot(
+    
+    aes(
+      x = variavel,
+      y = rmse * 100,
+      fill = area
+    )
+    
+  ) +
+  
+  geom_col(
+    position = "dodge"
+  ) +
+  
+  coord_flip() +
+  
+  scale_fill_manual(
+    values = cores_areas
+  ) +
+  
+  labs(
+    x = NULL,
+    y = "RMSE entre resolucoes (cm)",
+    fill = "Area",
+    title = "Sensibilidade a resolucao espacial"
+  ) +
+  
+  tema_cientifico()
+
+salvar_figura(
+  fig_rmse,
+  "07_rmse_resolucoes.png",
+  10, 8
+)
+
+
+# ============================================================
+# BLOCO 4
+# SENSIBILIDADE AO RAIO DE VIZINHANCA
+# ============================================================
+
+
+# 26. COMPARACAO PAREADA DOS RAIOS
+
+pares_raios <- alturas %>%
+  
+  pivot_wider(
+    
+    names_from = raio_m,
+    
+    values_from = altura_m,
+    
+    names_prefix = "raio"
+    
+  ) %>%
+  
+  filter(
+    
+    is.finite(raio1),
+    
+    is.finite(raio3)
+    
+  ) %>%
+  
+  mutate(
+    
+    diferenca_raio =
+      raio3 - raio1
+    
+  )
+
+resumo_raios <- pares_raios %>%
+  
+  group_by(
+    area,
+    resolucao_cm,
+    metodo
+  ) %>%
+  
+  summarise(
+    
+    n = n(),
+    
+    pearson = cor_segura(
+      raio1, raio3
+    ),
+    
+    spearman = cor_segura(
+      raio1, raio3, "spearman"
+    ),
+    
+    diferenca_media = mean(
+      diferenca_raio
+    ),
+    
+    diferenca_mediana = median(
+      diferenca_raio
+    ),
+    
+    mae = mean(
+      abs(diferenca_raio)
+    ),
+    
+    rmse = sqrt(
+      mean(diferenca_raio^2)
+    ),
+    
+    p95_raio1 = quantil_seguro(
+      raio1, 0.95
+    ),
+    
+    p95_raio3 = quantil_seguro(
+      raio3, 0.95
+    ),
+    
+    .groups = "drop"
+    
+  )
+
+salvar_tabela(
+  resumo_raios,
+  "17_sensibilidade_raios.csv"
+)
+
+raios_parcela <- pares_raios %>%
+  
+  group_by(
+    area,
+    plot_id,
+    resolucao_cm,
+    metodo
+  ) %>%
+  
+  summarise(
+    
+    diferenca_media = mean(
+      diferenca_raio
+    ),
+    
+    diferenca_mediana = median(
+      diferenca_raio
+    ),
+    
+    rmse = sqrt(
+      mean(diferenca_raio^2)
+    ),
+    
+    .groups = "drop"
+    
+  )
+
+salvar_tabela(
+  raios_parcela,
+  "18_sensibilidade_raios_parcelas.csv"
+)
+
+fig_raios <- ggplot(
+  
+  pares_raios,
+  
+  aes(
+    x = metodo,
+    y = diferenca_raio,
+    fill = factor(resolucao_cm)
+  )
+  
+) +
+  
+  geom_boxplot(
+    outlier.alpha = 0.15
+  ) +
+  
+  geom_hline(
+    yintercept = 0,
+    linetype = 2
+  ) +
+  
+  facet_wrap(~ area) +
+  
+  labs(
+    x = "Metodo",
+    y = "Altura raio 3 m - raio 1 m (m)",
+    fill = "Resolucao (cm)",
+    title = "Influencia do raio de vizinhanca"
+  ) +
+  
+  tema_cientifico()
+
+salvar_figura(
+  fig_raios,
+  "08_sensibilidade_raios.png",
+  13, 6
+)
+
+
+# ============================================================
+# BLOCO 5
+# INFLUENCIA TOPOGRAFICA
+# ============================================================
+
+
+# 27. ASSOCIACAO COM VARIAVEIS TOPOGRAFICAS
+
+# slope_mds nao representa apenas o terreno.
+# slope_srtm representa tendencias regionais.
+# Correlacao nao implica causalidade.
+
+preditores_topo <- c(
+  
+  "slope_mds",
+  
+  "slope_srtm",
+  
+  "h_srtm_center",
+  
+  "sd_mds_1m",
+  
+  "sd_mds_3m",
+  
+  "range_mds_1m",
+  
+  "range_mds_3m"
+  
+)
+
+associacoes_topo <- map_dfr(
+  
+  vars_altura,
+  
+  function(v) {
+    
+    map_dfr(
+      
+      preditores_topo,
+      
+      function(p) {
+        
+        dados %>%
+          
+          group_by(
+            area,
+            plot_id,
+            resolucao_cm
+          ) %>%
+          
+          summarise(
+            
+            altura = v,
+            
+            preditor = p,
+            
+            pearson = cor_segura(
+              .data[[v]],
+              .data[[p]]
+            ),
+            
+            spearman = cor_segura(
+              .data[[v]],
+              .data[[p]],
+              "spearman"
+            ),
+            
+            .groups = "drop"
+            
+          )
+        
+      }
+      
+    )
+    
+  }
+  
+)
+
+salvar_tabela(
+  associacoes_topo,
+  "19_associacoes_topografia_parcela.csv"
+)
+
+topo_sintese <- associacoes_topo %>%
+  
+  group_by(
+    
+    area,
+    resolucao_cm,
+    altura,
+    preditor
+    
+  ) %>%
+  
+  summarise(
+    
+    n_parcelas_validas = sum(
+      is.finite(spearman)
+    ),
+    
+    spearman_mediano = quantil_seguro(
+      spearman, 0.50
+    ),
+    
+    pearson_mediano = quantil_seguro(
+      pearson, 0.50
+    ),
+    
+    .groups = "drop"
+    
+  )
+
+salvar_tabela(
+  topo_sintese,
+  "20_associacoes_topografia_sintese.csv"
+)
+
+fig_topografia <- ggplot(
+  
+  topo_sintese,
+  
+  aes(
+    x = preditor,
+    y = altura,
+    fill = spearman_mediano
+  )
+  
+) +
+  
+  geom_tile(
+    colour = "white"
+  ) +
+  
+  facet_grid(
+    area ~ resolucao_cm
+  ) +
+  
+  scale_fill_gradient2(
+    
+    low = "#4477AA",
+    
+    mid = "white",
+    
+    high = "#CC6677",
+    
+    midpoint = 0,
+    
+    limits = c(-1, 1)
+    
+  ) +
+  
+  labs(
+    
+    x = NULL,
+    
+    y = NULL,
+    
+    fill = "Spearman",
+    
+    title =
+      "Associacoes estruturais e topograficas"
+    
+  ) +
+  
+  tema_cientifico() +
+  
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    )
+  )
+
+salvar_figura(
+  fig_topografia,
+  "09_associacoes_topograficas.png",
+  15, 11
+)
+
+
+# 28. ASSOCIACAO COM INDICADORES DE ARTEFATOS
+
+associacoes_artefatos <- map_dfr(
+  
+  vars_altura,
+  
+  function(v) {
+    
+    map_dfr(
+      
+      vars_artefatos,
+      
+      function(p) {
+        
+        dados %>%
+          
+          group_by(
+            area,
+            plot_id,
+            resolucao_cm
+          ) %>%
+          
+          summarise(
+            
+            altura = v,
+            
+            indicador = p,
+            
+            spearman = cor_segura(
+              .data[[v]],
+              .data[[p]],
+              "spearman"
+            ),
+            
+            .groups = "drop"
+            
+          )
+        
+      }
+      
+    )
+    
+  }
+  
+)
+
+salvar_tabela(
+  associacoes_artefatos,
+  "21_associacoes_artefatos.csv"
+)
+
+
+# 29. IDENTIFICACAO DE EXTREMOS
+
+extremos <- dados %>%
+  
+  filter(
+    
+    if_any(
+      all_of(vars_extremos),
+      ~ .x == 1
+    )
+    
+  ) %>%
+  
+  select(
+    
+    area,
+    plot_id,
+    sample_id,
+    resolucao_cm,
+    longitude,
+    latitude,
+    x_utm,
+    y_utm,
+    all_of(vars_altura),
+    all_of(vars_artefatos),
+    all_of(vars_extremos)
+    
+  )
+
+salvar_tabela(
+  extremos,
+  "22_pontos_alturas_extremas.csv"
+)
+
+# CSV para importacao no QGIS ou GEE.
+
+write_csv(
+  
+  extremos,
+  
+  file.path(
+    PASTA_BASES,
+    "pontos_extremos_inspecao.csv"
+  )
+  
+)
+
+
+# ============================================================
+# BLOCO 6
+# REDUNDANCIA DAS VARIAVEIS E PCA
+# ============================================================
+
+
+# 30. VARIAVEIS CANDIDATAS
+
+# Nao incluir:
+# - coordenadas
+# - identificadores
+# - elevacao absoluta
+# - indicadores QC
+# - bandas RGB
+# - SRTM bruto ou centralizado
+#
+# Objetivo: avaliar o conjunto estrutural local.
+
+vars_candidatas <- unique(
+  
+  c(
+    
+    vars_altura,
+    
+    vars_estrutura,
+    
+    vars_artefatos,
+    
+    "slope_mds"
+    
+  )
+  
+)
+
+lista_cor <- list()
+
+lista_redundancia <- list()
+
+lista_pca <- list()
+
+lista_loadings <- list()
+
+lista_scores <- list()
+
+
+# 31. ANALISE SEPARADA POR AREA E RESOLUCAO
+
+for (a in AREAS) {
+  
+  for (r in RESOLUCOES) {
+    
+    chave <- paste0(
+      a, "_", r, "cm"
+    )
+    
+    base <- dados %>%
+      
+      filter(
+        area == a,
+        resolucao_cm == r
+      ) %>%
+      
+      select(
+        area,
+        plot_id,
+        sample_id,
+        all_of(vars_candidatas)
+      )
+    
+    matriz <- base %>%
+      
+      select(
+        all_of(vars_candidatas)
+      ) %>%
+      
+      as.data.frame()
+    
+    # Remover variaveis constantes
+    # ou sem observacoes suficientes.
+    
+    manter <- vapply(
+      
+      matriz,
+      
+      function(x) {
+        
+        x <- x[is.finite(x)]
+        
+        length(x) >= 3 &&
+          sd(x) > 0
+        
+      },
+      
+      logical(1)
+      
+    )
+    
+    matriz <- matriz[, manter, drop = FALSE]
+    
+    completos <- complete.cases(matriz)
+    
+    matriz <- matriz[
+      completos, ,
+      drop = FALSE
+    ]
+    
+    if (
+      nrow(matriz) < 3 ||
+      ncol(matriz) < 2
+    ) {
+      warning(
+        paste("Base insuficiente:", chave)
+      )
+      next
+    }
+    
+    # --------------------------------------------------------
+    # 31.1. MATRIZ DE CORRELACAO
+    # --------------------------------------------------------
+    
+    matriz_cor <- cor(
+      
+      matriz,
+      
+      method = "spearman"
+      
+    )
+    
+    write.csv(
+      
+      matriz_cor,
+      
+      file.path(
+        
+        PASTA_TABELAS,
+        
+        paste0(
+          "23_matriz_cor_",
+          chave,
+          ".csv"
+        )
+        
+      )
+      
+    )
+    
+    cor_longa <- as.data.frame(
+      as.table(matriz_cor)
+    ) %>%
+      
+      as_tibble() %>%
+      
+      rename(
+        
+        variavel_a = Var1,
+        
+        variavel_b = Var2,
+        
+        correlacao = Freq
+        
+      ) %>%
+      
+      mutate(
+        
+        area = a,
+        
+        resolucao_cm = r
+        
+      )
+    
+    lista_cor[[chave]] <- cor_longa
+    
+    fig_cor <- ggplot(
+      
+      cor_longa,
+      
+      aes(
+        x = variavel_a,
+        y = variavel_b,
+        fill = correlacao
+      )
+      
+    ) +
+      
+      geom_tile() +
+      
+      scale_fill_gradient2(
+        
+        low = "#4477AA",
+        
+        mid = "white",
+        
+        high = "#CC6677",
+        
+        midpoint = 0,
+        
+        limits = c(-1, 1)
+        
+      ) +
+      
+      coord_fixed() +
+      
+      labs(
+        
+        x = NULL,
+        
+        y = NULL,
+        
+        fill = "Spearman",
+        
+        title = paste(
+          "Correlacao estrutural -",
+          chave
+        )
+        
+      ) +
+      
+      tema_cientifico() +
+      
+      theme(
+        
+        axis.text.x = element_text(
+          angle = 90,
+          size = 7,
+          vjust = 0.5
+        ),
+        
+        axis.text.y = element_text(
+          size = 7
+        )
+        
+      )
+    
+    salvar_figura(
+      
+      fig_cor,
+      
+      paste0(
+        "10_correlacao_",
+        chave,
+        ".png"
+      ),
+      
+      14, 13
+      
+    )
+    
+    
+    # --------------------------------------------------------
+    # 31.2. PARES COM ELEVADA REDUNDANCIA
+    # --------------------------------------------------------
+    
+    indices <- which(
+      
+      upper.tri(matriz_cor) &
+        
+        abs(matriz_cor) >= LIMIAR_COR,
+      
+      arr.ind = TRUE
+      
+    )
+    
+    redundancia <- tibble(
+      
+      area = rep(a, nrow(indices)),
+      
+      resolucao_cm = rep(
+        r, nrow(indices)
+      ),
+      
+      variavel_a = rownames(
+        matriz_cor
+      )[indices[, 1]],
+      
+      variavel_b = colnames(
+        matriz_cor
+      )[indices[, 2]],
+      
+      correlacao = matriz_cor[indices]
+      
+    )
+    
+    lista_redundancia[[chave]] <- redundancia
+    
+    
+    # --------------------------------------------------------
+    # 31.3. AGRUPAMENTO HIERARQUICO
+    # --------------------------------------------------------
+    
+    distancia <- as.dist(
+      
+      1 - abs(matriz_cor)
+      
+    )
+    
+    agrupamento <- hclust(
+      
+      distancia,
+      
+      method = "average"
+      
+    )
+    
+    png(
+      
+      filename = file.path(
+        
+        PASTA_FIGURAS,
+        
+        paste0(
+          "11_dendrograma_",
+          chave,
+          ".png"
+        )
+        
+      ),
+      
+      width = 4200,
+      
+      height = 2400,
+      
+      res = DPI
+      
+    )
+    
+    par(
+      mar = c(12, 4, 4, 2)
+    )
+    
+    plot(
+      
+      agrupamento,
+      
+      main = paste(
+        "Redundancia estrutural -",
+        chave
+      ),
+      
+      xlab = "",
+      
+      sub = "",
+      
+      ylab = "1 - |Spearman|",
+      
+      cex = 0.7,
+      
+      hang = -1
+      
+    )
+    
+    abline(
+      
+      h = 1 - LIMIAR_COR,
+      
+      col = "red",
+      
+      lty = 2
+      
+    )
+    
+    dev.off()
+    
+    
+    # --------------------------------------------------------
+    # 31.4. PCA EXPLORATORIA
+    # --------------------------------------------------------
+    
+    pca <- prcomp(
+      
+      matriz,
+      
+      center = TRUE,
+      
+      scale. = TRUE
+      
+    )
+    
+    variancia <- pca$sdev^2
+    
+    pct_variancia <-
+      
+      100 * variancia / sum(variancia)
+    
+    tabela_pca <- tibble(
+      
+      area = a,
+      
+      resolucao_cm = r,
+      
+      componente = seq_along(
+        pct_variancia
+      ),
+      
+      pct_variancia = pct_variancia,
+      
+      pct_acumulada = cumsum(
+        pct_variancia
+      )
+      
+    )
+    
+    lista_pca[[chave]] <- tabela_pca
+    
+    loadings <- as.data.frame(
+      pca$rotation
+    ) %>%
+      
+      rownames_to_column(
+        "variavel"
+      ) %>%
+      
+      as_tibble() %>%
+      
+      mutate(
+        
+        area = a,
+        
+        resolucao_cm = r
+        
+      )
+    
+    lista_loadings[[chave]] <- loadings
+    
+    scores <- bind_cols(
+      
+      base[completos, ] %>%
+        
+        select(
+          area,
+          plot_id,
+          sample_id
+        ),
+      
+      as_tibble(pca$x)
+      
+    ) %>%
+      
+      mutate(
+        resolucao_cm = r
+      )
+    
+    lista_scores[[chave]] <- scores
+    
+    fig_variancia <- tabela_pca %>%
+      
+      slice_head(n = 15) %>%
+      
+      ggplot(
+        
+        aes(
+          x = componente,
+          y = pct_variancia
+        )
+        
+      ) +
+      
+      geom_col(
+        fill = "#4477AA"
+      ) +
+      
+      geom_line(
+        
+        aes(y = pct_acumulada),
+        
+        colour = "#CC6677"
+        
+      ) +
+      
+      geom_point(
+        
+        aes(y = pct_acumulada),
+        
+        colour = "#CC6677"
+        
+      ) +
+      
+      labs(
+        
+        x = "Componente principal",
+        
+        y = "Variancia explicada (%)",
+        
+        title = paste(
+          "PCA -", chave
+        )
+        
+      ) +
+      
+      tema_cientifico()
+    
+    salvar_figura(
+      
+      fig_variancia,
+      
+      paste0(
+        "12_variancia_pca_",
+        chave,
+        ".png"
+      ),
+      
+      9, 6
+      
+    )
+    
+    fig_scores <- ggplot(
+      
+      scores,
+      
+      aes(
+        x = PC1,
+        y = PC2,
+        colour = plot_id
+      )
+      
+    ) +
+      
+      geom_point(
+        
+        alpha = 0.35,
+        
+        size = 1
+        
+      ) +
+      
+      labs(
+        
+        x = paste0(
+          
+          "PC1 (",
+          
+          round(pct_variancia[1], 1),
+          
+          "%)"
+          
+        ),
+        
+        y = paste0(
+          
+          "PC2 (",
+          
+          round(pct_variancia[2], 1),
+          
+          "%)"
+          
+        ),
+        
+        colour = "Parcela",
+        
+        title = paste(
+          "Distribuicao estrutural -",
+          chave
+        )
+        
+      ) +
+      
+      tema_cientifico()
+    
+    salvar_figura(
+      
+      fig_scores,
+      
+      paste0(
+        "13_scores_pca_",
+        chave,
+        ".png"
+      ),
+      
+      9, 7
+      
+    )
+    
+  }
+  
+}
+
+
+# 32. EXPORTACAO DAS ANALISES MULTIVARIADAS
+
+salvar_tabela(
+  
+  bind_rows(lista_cor),
+  
+  "24_correlacoes_consolidadas.csv"
+  
+)
+
+redundancia_total <- bind_rows(
+  lista_redundancia
+)
+
+salvar_tabela(
+  
+  redundancia_total,
+  
+  "25_pares_redundantes.csv"
+  
+)
+
+salvar_tabela(
+  
+  bind_rows(lista_pca),
+  
+  "26_variancia_pca.csv"
+  
+)
+
+salvar_tabela(
+  
+  bind_rows(lista_loadings),
+  
+  "27_loadings_pca.csv"
+  
+)
+
+salvar_tabela(
+  
+  bind_rows(lista_scores),
+  
+  "28_scores_pca.csv"
+  
+)
+
+
+# 33. REDUNDANCIA RECORRENTE
+
+# Identificar pares altamente correlacionados
+# em diferentes areas e resolucoes.
+
+cor_total <- bind_rows(lista_cor) %>%
+  
+  mutate(
+    
+    var1 = pmin(
+      as.character(variavel_a),
+      as.character(variavel_b)
+    ),
+    
+    var2 = pmax(
+      as.character(variavel_a),
+      as.character(variavel_b)
+    )
+    
+  ) %>%
+  
+  filter(var1 != var2) %>%
+  
+  distinct(
+    
+    area,
+    
+    resolucao_cm,
+    
+    var1,
+    
+    var2,
+    
+    .keep_all = TRUE
+    
+  )
+
+redundancia_recorrente <- cor_total %>%
+  
+  group_by(var1, var2) %>%
+  
+  summarise(
+    
+    n_cenarios_avaliados = sum(
+      is.finite(correlacao)
+    ),
+    
+    n_cenarios_redundantes = sum(
+      
+      abs(correlacao) >= LIMIAR_COR,
+      
+      na.rm = TRUE
+      
+    ),
+    
+    pct_cenarios_redundantes =
+      
+      100 * n_cenarios_redundantes /
+      
+      n_cenarios_avaliados,
+    
+    correlacao_abs_mediana = median(
+      
+      abs(correlacao),
+      
+      na.rm = TRUE
+      
+    ),
+    
+    .groups = "drop"
+    
+  ) %>%
+  
+  arrange(
+    
+    desc(pct_cenarios_redundantes),
+    
+    desc(correlacao_abs_mediana)
+    
+  )
+
+salvar_tabela(
+  
+  redundancia_recorrente,
+  
+  "29_redundancia_recorrente.csv"
+  
+)
+
+
+# ============================================================
+# 34. SINTESE PARA O SCRIPT 02
+# ============================================================
+
+# Nao selecionar automaticamente variaveis
+# apenas por estabilidade ou redundancia.
+#
+# A selecao definitiva depende da capacidade
+# de discriminacao ecologica das classes.
+
+sintese_candidatas <- concordancia_area %>%
+  
+  filter(
+    variavel %in% vars_candidatas
+  ) %>%
+  
+  group_by(variavel) %>%
+  
+  summarise(
+    
+    n_areas = n_distinct(area),
+    
+    pearson_mediano = quantil_seguro(
+      pearson, 0.50
+    ),
+    
+    spearman_mediano = quantil_seguro(
+      spearman, 0.50
+    ),
+    
+    rmse_mediano = median(
+      rmse, na.rm = TRUE
+    ),
+    
+    rmse_max = max(
+      rmse, na.rm = TRUE
+    ),
+    
+    mae_mediano = median(
+      mae, na.rm = TRUE
+    ),
+    
+    .groups = "drop"
+    
+  ) %>%
+  
+  left_join(
+    
+    redundancia_recorrente %>%
+      
+      filter(
+        
+        n_cenarios_avaliados == 6,
+        
+        pct_cenarios_redundantes == 100
+        
+      ) %>%
+      
+      select(var1, var2) %>%
+      
+      pivot_longer(
+        
+        cols = everything(),
+        
+        values_to = "variavel"
+        
+      ) %>%
+      
+      count(
+        
+        variavel,
+        
+        name = "n_pares_redundantes_recorrentes"
+        
+      ),
+    
+    by = "variavel"
+    
+  ) %>%
+  
+  mutate(
+    
+    n_pares_redundantes_recorrentes =
+      replace_na(
+        n_pares_redundantes_recorrentes,
+        0L
+      )
+    
+  )
+
+salvar_tabela(
+  
+  sintese_candidatas,
+  
+  "30_sintese_variaveis_candidatas.csv"
+  
+)
+
+
+# ============================================================
+# 35. RESUMO FINAL
+# ============================================================
+
+resumo_final <- tibble(
+  
+  indicador = c(
+    
+    "Areas",
+    
+    "Parcelas",
+    
+    "Registros originais",
+    
+    "Registros validados",
+    
+    "Pontos geograficos validados",
+    
+    "Variaveis candidatas",
+    
+    "Registros sinalizados como extremos"
+    
+  ),
+  
+  valor = c(
+    
+    n_distinct(amostras$area),
+    
+    n_distinct(parcelas$plot_id),
+    
+    nrow(amostras),
+    
+    nrow(dados),
+    
+    n_distinct(dados$sample_id),
+    
+    length(vars_candidatas),
+    
+    nrow(extremos)
+    
+  )
+  
+)
+
+salvar_tabela(
+  
+  resumo_final,
+  
+  "31_resumo_final.csv"
+  
+)
+
+capture.output(
+  
+  sessionInfo(),
+  
+  file = file.path(
+    PASTA_SAIDA,
+    "sessionInfo.txt"
+  )
+  
+)
+
+cat("\n")
+cat("========================================\n")
+cat("ANALISE EXPLORATORIA CONCLUIDA\n")
+cat("========================================\n")
+
+print(resumo_final)
+
+cat("\nINTEGRIDADE DAS BASES\n")
+
+print(resumo_integridade)
+
+cat("\nCONCORDANCIA DAS ALTURAS\n")
+
+print(
+  
+  concordancia_area %>%
+    
+    filter(
+      variavel %in% vars_altura
+    ),
+  
+  n = Inf
+  
+)
+
+cat("\nRESULTADOS SALVOS EM:\n")
+
+cat(PASTA_SAIDA)
+
+cat("\n")
+
+# ============================================================
+# FIM DO SCRIPT R01 - V1.0
+# ============================================================
